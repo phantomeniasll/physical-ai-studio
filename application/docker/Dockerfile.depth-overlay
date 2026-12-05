@@ -1,0 +1,189 @@
+# Quick depth-recording overlay for the classic builder (no BuildKit or buildx needed).
+#
+# Same result as the `depth-overlay` target of ./Dockerfile: puts this source tree on top of an
+# already-built Studio image instead of rebuilding its Python environment. The ffmpeg-builder and
+# web-ui stages are copied from ./Dockerfile; keep them in sync.
+#
+# Context: a directory (or tar) holding `ui/` (application/ui without node_modules),
+# `backend/` (application/backend/src, pyproject.toml, uv.lock) and `library/`:
+#
+#   DOCKER_BUILDKIT=0 docker build -f Dockerfile.depth-overlay \
+#     --cpu-quota 1280000 --cpu-period 100000 --memory 16g \
+#     --build-arg BUILD_JOBS=12 -t physical-ai-studio-xpu:depth <context>
+
+ARG PYTHON_VERSION=3.13
+ARG DEPTH_OVERLAY_BASE=ghcr.io/open-edge-platform/physical-ai-studio-xpu:main
+
+FROM node:26-alpine3.22@sha256:c7932b9e5e337b0e733d6e16abc1b0e104759e8b05e59ed56586cce967d26dfe AS web-ui
+
+WORKDIR /home/app/web_ui/
+
+COPY ui/package.json ./
+COPY ui/package-lock.json ./
+RUN npm ci --audit=false --ignore-scripts
+
+COPY ui/tsconfig.base.json ./
+COPY ui/tsconfig.json ./
+COPY ui/rsbuild.config.ts ./
+COPY ui/src/ src/
+
+RUN npm run build
+
+FROM python:${PYTHON_VERSION}-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS ffmpeg-builder
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Pinned source revisions for reproducible builds.
+ARG LIBVPL_REF=778a66d6c6537f08eabb91955dbbf1bce3812894
+ARG FFMPEG_REF=9dd0fe0225c2c3406ca49430a74c8660b1713889
+ARG OPENH264_REF=e3f5b10438e2bacc155cf54578222bd4236c9f06
+ARG SVTAV1_REF=349f4eb9c369f68d463029d1cd37551c90b7de51
+# Must match the `av` version resolved in application/backend/uv.lock.
+ARG PYAV_VERSION=15.1.0
+# Parallel compile jobs for the native builds; empty uses every CPU.
+ARG BUILD_JOBS=
+# Depth recording (RealSense) encodes 12-bit lossless HEVC with libx265, LeRobot's depth
+# format. libx265 is GPL, so enabling it builds FFmpeg with --enable-gpl and makes this
+# image GPL. Set to false for the LGPL build without depth recording.
+ARG ENABLE_X265_DEPTH=true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        git \
+        build-essential \
+        cmake \
+        meson \
+        ninja-build \
+        pkg-config \
+        yasm \
+        nasm \
+        libdrm-dev \
+        libva-dev \
+        libnuma-dev \
+        libvpx-dev \
+        libdav1d-dev \
+    && if [ "${ENABLE_X265_DEPTH}" = "true" ]; then \
+        apt-get install -y --no-install-recommends libx265-dev; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python packaging tools for building the PyAV wheel.
+RUN python -m pip install --no-cache-dir \
+        "pip==25.*" \
+        "setuptools==75.*" \
+        "wheel==0.45.*" \
+        "Cython==3.0.*"
+
+ENV VPL_INSTALL_DIR=/opt/vpl
+ENV FFMPEG_INSTALL_DIR=/opt/ffmpeg-vpl
+WORKDIR /tmp
+
+# oneVPL dispatcher + headers (enables the *_qsv codecs in FFmpeg).
+RUN git init libvpl \
+    && git -C libvpl remote add origin https://github.com/intel/libvpl.git \
+    && git -C libvpl fetch --depth 1 origin "${LIBVPL_REF}" \
+    && git -C libvpl checkout FETCH_HEAD \
+    && cmake -B libvpl/build -S /tmp/libvpl \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${VPL_INSTALL_DIR}" \
+    && cmake --build libvpl/build -j"${BUILD_JOBS:-$(nproc)}" \
+    && cmake --install libvpl/build
+
+# Make the custom libvpl and FFmpeg visible to later build steps.
+ENV PKG_CONFIG_PATH="/opt/vpl/lib/pkgconfig:/opt/vpl/lib64/pkgconfig:/opt/ffmpeg-vpl/lib/pkgconfig:/opt/ffmpeg-vpl/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" \
+    LD_LIBRARY_PATH="/opt/vpl/lib:/opt/vpl/lib64:/opt/ffmpeg-vpl/lib:/usr/local/lib" \
+    PATH="/opt/ffmpeg-vpl/bin:${PATH}"
+
+# Software fallback encoder: OpenH264 (BSD, Cisco).
+RUN git init openh264 \
+    && git -C openh264 remote add origin https://github.com/cisco/openh264.git \
+    && git -C openh264 fetch --depth 1 origin "${OPENH264_REF}" \
+    && git -C openh264 checkout FETCH_HEAD \
+    && make -C openh264 -j"${BUILD_JOBS:-$(nproc)}" \
+    && make -C openh264 install \
+    && ldconfig
+
+# Software fallback encoder: SVT-AV1 (BSD).
+RUN git init svtav1 \
+    && git -C svtav1 remote add origin https://gitlab.com/AOMediaCodec/SVT-AV1.git \
+    && git -C svtav1 fetch --depth 1 origin "${SVTAV1_REF}" \
+    && git -C svtav1 checkout FETCH_HEAD \
+    && cmake -B svtav1/build -S /tmp/svtav1 -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build svtav1/build -j"${BUILD_JOBS:-$(nproc)}" \
+    && cmake --install svtav1/build \
+    && ldconfig
+
+# FFmpeg — LGPL build unless ENABLE_X265_DEPTH (then GPL, with libx265 for depth
+# recording; libx265 is copied next to FFmpeg's libraries so the runtime stages get
+# it with /opt/ffmpeg-vpl). No --enable-nonfree. Every other enabled
+# external library (libvpl/MIT, libvpx/BSD, libopenh264/BSD, libsvtav1/BSD,
+# libdav1d/BSD, vaapi/MIT) is LGPL-compatible. libdav1d is the software AV1
+# decoder — FFmpeg's built-in av1 decoder is hwaccel-only and cannot decode
+# AV1 in software, which the training data loader requires.
+RUN git init ffmpeg \
+    && git -C ffmpeg remote add origin https://github.com/FFmpeg/FFmpeg.git \
+    && git -C ffmpeg fetch --depth 1 origin "${FFMPEG_REF}" \
+    && git -C ffmpeg checkout FETCH_HEAD
+
+WORKDIR /tmp/ffmpeg
+RUN X265_FLAGS=""; \
+    if [ "${ENABLE_X265_DEPTH}" = "true" ]; then X265_FLAGS="--enable-gpl --enable-libx265"; fi; \
+    ./configure \
+        --prefix="${FFMPEG_INSTALL_DIR}" \
+        --extra-cflags="-I${VPL_INSTALL_DIR}/include" \
+        --extra-ldflags="-L${VPL_INSTALL_DIR}/lib -L${VPL_INSTALL_DIR}/lib64" \
+        --extra-libs="-lpthread -lm" \
+        --enable-libvpl \
+        --enable-vaapi \
+        --enable-shared \
+        --disable-static \
+        --enable-libsvtav1 \
+        --enable-libopenh264 \
+        --enable-libvpx \
+        --enable-libdav1d \
+        ${X265_FLAGS} \
+    && make -j"${BUILD_JOBS:-$(nproc)}" \
+    && make install \
+    && ldconfig \
+    && if [ "${ENABLE_X265_DEPTH}" = "true" ]; then \
+        cp -a /usr/lib/x86_64-linux-gnu/libx265.so.* "${FFMPEG_INSTALL_DIR}/lib/"; \
+    fi
+
+# Fail the build early if QSV encoders or the software AV1 decoder are missing.
+RUN ffmpeg -version \
+    && ffmpeg -hide_banner -encoders | grep qsv \
+    && ffmpeg -hide_banner -h encoder=h264_qsv > /dev/null \
+    && ffmpeg -hide_banner -decoders | grep libdav1d \
+    && if [ "${ENABLE_X265_DEPTH}" = "true" ]; then ffmpeg -hide_banner -h encoder=libx265 | grep -q gray12le; fi
+
+# Compile the PyAV wheel from source against the custom FFmpeg.
+WORKDIR /build
+RUN python -m pip wheel --no-binary av "av==${PYAV_VERSION}" -w /dist
+
+FROM ${DEPTH_OVERLAY_BASE}
+ARG APP_UID=1000
+ARG APP_GID=1000
+USER root
+COPY --from=ffmpeg-builder /opt/ffmpeg-vpl /opt/ffmpeg-vpl
+COPY --from=ffmpeg-builder /dist /tmp/av-dist
+COPY --from=web-ui /home/app/web_ui/dist /app/application/ui/dist
+COPY backend/src /app/application/backend/src
+COPY backend/pyproject.toml backend/uv.lock /app/application/backend/
+COPY library /tmp/library
+RUN RUNTIME_REV="$(sed -n 's/^physicalai = { git = "\(.*\)", rev = "\([0-9a-f]*\)" }$/\1@\2/p' \
+        /app/application/backend/pyproject.toml)" \
+    && test -n "${RUNTIME_REV}" \
+    && uv pip install --python /app/application/backend/.venv/bin/python --no-deps --reinstall \
+        /tmp/av-dist/av-*.whl "physicalai @ git+${RUNTIME_REV}" /tmp/library \
+    && rm -rf /tmp/library /tmp/av-dist /root/.cache/uv \
+    && chown -R "${APP_UID}:${APP_GID}" /app/application/backend/src /app/application/ui/dist \
+    && /app/application/backend/.venv/bin/python -c \
+        "import av, physicalai.capture as c; print('PyAV', av.__version__); \
+assert 'libx265' in av.codecs_available, 'no libx265'; \
+assert hasattr(c.SharedCamera, 'read_latest_rgbd'), 'old runtime'"
+WORKDIR /app/application/backend
+USER appuser
+CMD ["./run.sh"]
