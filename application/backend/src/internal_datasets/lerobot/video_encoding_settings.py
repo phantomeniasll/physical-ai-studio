@@ -254,9 +254,21 @@ class StudioDepthEncoderConfig(DepthEncoderConfig):
             )
 
 
-@cache
+_DEPTH_PROBE_OK: set[tuple[str, str]] = set()
+"""Depth codecs that encoded a frame; only successes are remembered, so a passing failure is retried."""
+
+
 def _encode_probe_depth(vcodec: str, pix_fmt: str) -> bool:
     """Probe a depth codec by encoding and muxing one 12-bit grayscale frame."""
+    if (vcodec, pix_fmt) in _DEPTH_PROBE_OK:
+        return True
+    if _encode_probe_depth_once(vcodec, pix_fmt):
+        _DEPTH_PROBE_OK.add((vcodec, pix_fmt))
+        return True
+    return False
+
+
+def _encode_probe_depth_once(vcodec: str, pix_fmt: str) -> bool:
     import av
     import numpy as np
 
