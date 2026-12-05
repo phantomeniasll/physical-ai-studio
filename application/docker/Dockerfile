@@ -4,6 +4,8 @@
 
 # Build arguments
 ARG PYTHON_VERSION=3.13
+# Base of the quick `depth-overlay` target: an already-built Studio image.
+ARG DEPTH_OVERLAY_BASE=ghcr.io/open-edge-platform/physical-ai-studio-xpu:main
 
 # ===========================================================================
 # Stage 1: Build Web UI
@@ -74,6 +76,8 @@ ARG OPENH264_REF=e3f5b10438e2bacc155cf54578222bd4236c9f06
 ARG SVTAV1_REF=349f4eb9c369f68d463029d1cd37551c90b7de51
 # Must match the `av` version resolved in application/backend/uv.lock.
 ARG PYAV_VERSION=15.1.0
+# Parallel compile jobs for the native builds; empty uses every CPU.
+ARG BUILD_JOBS=
 # Depth recording (RealSense) encodes 12-bit lossless HEVC with libx265, LeRobot's depth
 # format. libx265 is GPL, so enabling it builds FFmpeg with --enable-gpl and makes this
 # image GPL. Set to false for the LGPL build without depth recording.
@@ -120,7 +124,7 @@ RUN git init libvpl \
     && cmake -B libvpl/build -S /tmp/libvpl \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${VPL_INSTALL_DIR}" \
-    && cmake --build libvpl/build -j"$(nproc)" \
+    && cmake --build libvpl/build -j"${BUILD_JOBS:-$(nproc)}" \
     && cmake --install libvpl/build
 
 # Make the custom libvpl and FFmpeg visible to later build steps.
@@ -133,7 +137,7 @@ RUN git init openh264 \
     && git -C openh264 remote add origin https://github.com/cisco/openh264.git \
     && git -C openh264 fetch --depth 1 origin "${OPENH264_REF}" \
     && git -C openh264 checkout FETCH_HEAD \
-    && make -C openh264 -j"$(nproc)" \
+    && make -C openh264 -j"${BUILD_JOBS:-$(nproc)}" \
     && make -C openh264 install \
     && ldconfig
 
@@ -143,7 +147,7 @@ RUN git init svtav1 \
     && git -C svtav1 fetch --depth 1 origin "${SVTAV1_REF}" \
     && git -C svtav1 checkout FETCH_HEAD \
     && cmake -B svtav1/build -S /tmp/svtav1 -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build svtav1/build -j"$(nproc)" \
+    && cmake --build svtav1/build -j"${BUILD_JOBS:-$(nproc)}" \
     && cmake --install svtav1/build \
     && ldconfig
 
@@ -176,7 +180,7 @@ RUN X265_FLAGS=""; \
         --enable-libvpx \
         --enable-libdav1d \
         ${X265_FLAGS} \
-    && make -j"$(nproc)" \
+    && make -j"${BUILD_JOBS:-$(nproc)}" \
     && make install \
     && ldconfig \
     && if [ "${ENABLE_X265_DEPTH}" = "true" ]; then \
@@ -683,3 +687,43 @@ RUN --mount=type=bind,from=ffmpeg-builder,source=/dist,target=/dist,ro \
 WORKDIR /app/application/backend
 USER appuser
 CMD ["./run.sh"]
+
+# ===========================================================================
+# Quick depth-recording overlay
+#
+# Puts this source tree on top of an already-built Studio image
+# (DEPTH_OVERLAY_BASE) instead of rebuilding its Python environment: FFmpeg
+# with libx265 and the PyAV wheel built against it, the runtime fork, the
+# library, the backend source and the UI. Minutes instead of an hour; the
+# dependency set must match the base image's (same upstream revision).
+#
+#   docker buildx build -f application/docker/Dockerfile --target depth-overlay \
+#     --build-context libs=library --build-arg BUILD_JOBS=12 \
+#     -t physical-ai-studio-xpu:depth --load .
+# ===========================================================================
+FROM ${DEPTH_OVERLAY_BASE} AS depth-overlay
+ARG APP_UID=1000
+ARG APP_GID=1000
+USER root
+COPY --link --from=ffmpeg-builder /opt/ffmpeg-vpl /opt/ffmpeg-vpl
+COPY --link --from=app-source --chown=${APP_UID}:${APP_GID} /app/application/backend/src /app/application/backend/src
+COPY --link --from=app-source --chown=${APP_UID}:${APP_GID} \
+    /app/application/backend/pyproject.toml /app/application/backend/uv.lock /app/application/backend/
+COPY --link --from=web-ui --chown=${APP_UID}:${APP_GID} /home/app/web_ui/dist /app/application/ui/dist
+RUN --mount=type=bind,from=ffmpeg-builder,source=/dist,target=/dist,ro \
+    --mount=type=bind,from=libs,target=/tmp/library-src,ro \
+    cp -r /tmp/library-src /tmp/library \
+    && RUNTIME_REV="$(sed -n 's/^physicalai = { git = "\(.*\)", rev = "\([0-9a-f]*\)" }$/\1@\2/p' \
+        /app/application/backend/pyproject.toml)" \
+    && test -n "${RUNTIME_REV}" \
+    && uv pip install --python /app/application/backend/.venv/bin/python --no-deps --reinstall \
+        /dist/av-*.whl "physicalai @ git+${RUNTIME_REV}" /tmp/library \
+    && rm -rf /tmp/library \
+    && /app/application/backend/.venv/bin/python -c \
+        "import av, physicalai.capture as c; print('PyAV', av.__version__); \
+assert 'libx265' in av.codecs_available, 'no libx265'; \
+assert hasattr(c.SharedCamera, 'read_latest_rgbd'), 'old runtime'"
+WORKDIR /app/application/backend
+USER appuser
+CMD ["./run.sh"]
+
