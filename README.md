@@ -10,9 +10,21 @@
 
 </div>
 
+> [!NOTE]
+> **Depth-recording fork.** This fork records aligned RealSense depth next to color. Set a RealSense
+> camera's *Recorded streams* to **Color + depth** (or **Depth only**) and datasets gain
+> `observation.images.<camera>_depth`: lossless 12-bit HEVC in LeRobot's own depth format, readable
+> by stock LeRobot 0.7 (millimetres, ~1.5 mm steps at 1 m). Sessions show a live colorized depth
+> view, the dataset viewer plays colorized depth previews, and training skips depth for the RGB
+> policies. It needs the runtime fork
+> [`phantomeniasll/physicalai@feat/shared-camera-depth`](https://github.com/phantomeniasll/physicalai/tree/feat/shared-camera-depth)
+> (pinned in `pyproject.toml`) and FFmpeg with libx265: the Docker image builds it by default
+> (`ENABLE_X265_DEPTH=true`, which makes the image GPL; pass `false` for the LGPL build without depth).
+
 ---
 
 ## Studio UI
+
 
 Collect demonstrations, train policies, and run inference through a visual interface.
 
