@@ -70,3 +70,17 @@ def test_realsense_depth_uses_a_mode_the_depth_sensor_has(color: tuple[int, int]
     init_args = build_camera_config(camera).init_args
 
     assert (init_args["depth_width"], init_args["depth_height"]) == depth
+
+
+@pytest.mark.parametrize(
+    ("color", "depth"),
+    [((640, 480), (640, 480)), ((1280, 720), (640, 360)), ((1920, 1080), (640, 360)), ((424, 240), (424, 240))],
+)
+def test_depth_is_recorded_at_most_640_px_wide(color: tuple[int, int], depth: tuple[int, int]) -> None:
+    from runtime_session.store import ImageSpec
+    from workers.camera_worker import depth_image_spec
+
+    spec = depth_image_spec(ImageSpec(height=color[1], width=color[0]))
+
+    assert (spec.width, spec.height) == depth
+    assert spec.is_depth

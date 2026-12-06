@@ -24,10 +24,26 @@ def camera_image_spec(config: Camera) -> ImageSpec:
     return ImageSpec(height=payload.height or 480, width=payload.width or 640)
 
 
+DEPTH_MAX_SIDE = 640
+"""Longest side of a recorded depth image.
+
+Depth is recorded losslessly (12-bit HEVC), which costs CPU per pixel: two 1280x720 depth streams at
+30 fps take a whole laptop, two 640x360 streams about a quarter of it. A D400 depth map holds less
+detail than its 720p grid, so it is recorded at most 640 px wide and downsampled without
+interpolating between distances.
+"""
+
+
+def depth_image_spec(color: ImageSpec) -> ImageSpec:
+    """The depth slot for a camera whose color image is ``color``: the same view, at most 640 px on its longest side."""
+    scale = min(1.0, DEPTH_MAX_SIDE / max(color.width, color.height))
+    return ImageSpec.depth(height=max(1, round(color.height * scale)), width=max(1, round(color.width * scale)))
+
+
 def camera_image_specs(key: str, config: Camera) -> dict[str, ImageSpec]:
     """The store slots a camera recorded as ``key`` writes: its color image, its depth image or both.
 
-    Depth is aligned to the color image, so it has the color image's size.
+    Depth is aligned to the color image, so it shows the same view, at most 640 px on its longest side.
     """
     color = camera_image_spec(config)
     color_key, depth_key = camera_stream_keys(key, config)
@@ -35,7 +51,7 @@ def camera_image_specs(key: str, config: Camera) -> dict[str, ImageSpec]:
     if color_key is not None:
         specs[color_key] = color
     if depth_key is not None:
-        specs[depth_key] = ImageSpec.depth(height=color.height, width=color.width)
+        specs[depth_key] = depth_image_spec(color)
     return specs
 
 
@@ -92,6 +108,7 @@ class CameraWorker(ThreadWorker[SharedCamera]):
         self.key = key
         self.is_locked = is_locked
         self._image = camera_image_spec(config)
+        self._depth_image = depth_image_spec(self._image)
         self.color_key, self.depth_key = camera_stream_keys(key, config)
         self.keys = tuple(k for k in (self.color_key, self.depth_key) if k is not None)
         """The store slots this worker writes."""
@@ -145,6 +162,7 @@ class CameraWorker(ThreadWorker[SharedCamera]):
     async def _capture(self, context: SharedCamera) -> None:
         rate = Rate(self.config.payload.fps, name=self.name)
         size = (self._image.width, self._image.height)
+        depth_size = (self._depth_image.width, self._depth_image.height)
         camera: SharedCamera | None = context
         previous = None
         reconnecting = False
@@ -156,7 +174,9 @@ class CameraWorker(ThreadWorker[SharedCamera]):
                 if self.depth_key is not None:
                     if depth is None:
                         raise DepthUnavailableError(f"Camera {self.config.name!r} stopped sending depth")
-                    self.store.write_observation(self.depth_key, self._fit(depth.data, size), timestamp=frame.timestamp)
+                    self.store.write_observation(
+                        self.depth_key, self._fit(depth.data, depth_size), timestamp=frame.timestamp
+                    )
                 if self.color_key is not None:
                     self.store.write_observation(self.color_key, self._fit(frame.data, size), timestamp=frame.timestamp)
                 if reconnecting:
@@ -171,7 +191,7 @@ class CameraWorker(ThreadWorker[SharedCamera]):
 
     def _fit(self, data: np.ndarray, size: tuple[int, int]) -> np.ndarray:
         """``data`` at the store slot's size; depth is resized without interpolating between distances."""
-        if data.shape[:2] == self._image.shape[:2]:
+        if data.shape[1::-1] == size:
             return data
         interpolation = cv2.INTER_NEAREST if data.dtype == np.uint16 else cv2.INTER_LINEAR
         return cv2.resize(data, size, interpolation=interpolation)

@@ -244,7 +244,10 @@ class StudioDepthEncoderConfig(DepthEncoderConfig):
     preset: int | str | None = "ultrafast"
     fast_decode: int = 0
     video_backend: str = "pyav"
-    extra_options: dict[str, Any] = field(default_factory=lambda: {"x265-params": "lossless=1:log-level=error"})
+    # pools/frame-threads cap each depth encoder at 4 threads, so recording never takes the whole machine.
+    extra_options: dict[str, Any] = field(
+        default_factory=lambda: {"x265-params": "lossless=1:log-level=error:pools=4:frame-threads=1"}
+    )
 
     def resolve_vcodec(self) -> None:
         if not _encode_probe_depth(self.vcodec, self.pix_fmt):
